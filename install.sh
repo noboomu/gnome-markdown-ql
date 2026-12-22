@@ -24,18 +24,43 @@ readonly PROJECT_NAME="GNOME Markdown QuickLook"
 readonly PROJECT_VERSION="1.0.0"
 readonly PROJECT_URL="https://github.com/noboomu/gnome-markdown-ql"
 
+# Detect modern GNOME Sushi (plugins-1 / GTK4 / WebKit 6.0) vs legacy viewers API
+detect_sushi_api() {
+    local gresource="/usr/share/sushi/org.gnome.NautilusPreviewer.src.gresource"
+    if command -v gresource &> /dev/null && [[ -f "$gresource" ]] && \
+       gresource list "$gresource" 2>/dev/null | grep -q 'plugin-api-1\.js'; then
+        echo "plugins-1"
+    else
+        echo "legacy"
+    fi
+}
+
+readonly SUSHI_API="$(detect_sushi_api)"
+
 # Installation paths
 if [[ $EUID -eq 0 ]]; then
     readonly INSTALL_MODE="system"
-    readonly SUSHI_DIR="/usr/share/sushi/viewers"
+    readonly DATA_DIR="/opt/gnome-markdown-quicklook"
     readonly CONVERTER_DIR="/usr/local/bin"
     readonly MIME_DIR="/usr/share/mime/packages"
+    if [[ "$SUSHI_API" == "plugins-1" ]]; then
+        readonly SUSHI_DIR="/usr/lib/sushi/plugins-1"
+    else
+        readonly SUSHI_DIR="/usr/share/sushi/viewers"
+    fi
 else
     readonly INSTALL_MODE="user"
-    readonly SUSHI_DIR="$HOME/.local/share/sushi/viewers"
+    readonly DATA_DIR="$HOME/.local/share/gnome-markdown-quicklook"
     readonly CONVERTER_DIR="$HOME/.local/bin"
     readonly MIME_DIR="$HOME/.local/share/mime/packages"
+    if [[ "$SUSHI_API" == "plugins-1" ]]; then
+        readonly SUSHI_DIR="$HOME/.local/share/sushi/plugins-1"
+    else
+        readonly SUSHI_DIR="$HOME/.local/share/sushi/viewers"
+    fi
 fi
+
+readonly VENV_DIR="$DATA_DIR/.venv"
 
 # Utility functions
 print_header() {
@@ -95,9 +120,16 @@ check_dependencies() {
         missing_deps+=("gnome-sushi")
     fi
 
-    # Check WebKit2GTK
-    if ! pkg-config --exists webkit2gtk-4.1 && ! pkg-config --exists webkit2gtk-4.0; then
-        missing_deps+=("libwebkit2gtk-4.1-dev")
+    # Check WebKitGTK runtime/typelib
+    if [[ "$SUSHI_API" == "plugins-1" ]]; then
+        if ! find /usr/lib /usr/lib64 -name 'WebKit-6.0.typelib' 2>/dev/null | grep -q .; then
+            missing_deps+=("gir1.2-webkit-6.0")
+        fi
+    else
+        if ! find /usr/lib /usr/lib64 -name 'WebKit2-4.1.typelib' -o -name 'WebKit2-4.0.typelib' 2>/dev/null | grep -q . && \
+           ! pkg-config --exists webkit2gtk-4.1 && ! pkg-config --exists webkit2gtk-4.0; then
+            missing_deps+=("gir1.2-webkit2-4.1")
+        fi
     fi
 
     # Check Python
@@ -117,17 +149,15 @@ check_dependencies() {
 setup_python_env() {
     print_step "Setting up Python environment..."
 
+    mkdir -p "$DATA_DIR"
+
     if command -v uv &> /dev/null; then
         print_info "Using ${CYAN}uv${NC} for dependency management"
 
-        # Create temporary project for dependencies
-        local temp_dir=$(mktemp -d)
-        cd "$temp_dir"
-
-        cat > pyproject.toml << 'EOF'
+        cat > "$DATA_DIR/pyproject.toml" << 'EOF'
 [project]
-name = "gnome-markdown-quicklook-installer"
-version = "0.1.0"
+name = "gnome-markdown-quicklook-runtime"
+version = "1.0.0"
 dependencies = [
     "markdown>=3.5",
     "pygments>=2.15",
@@ -138,16 +168,13 @@ dependencies = [
 ]
 EOF
 
-        uv sync --quiet &
+        (cd "$DATA_DIR" && uv sync --quiet) &
         spinner $!
-        print_success "Python dependencies installed"
-
-        # Export the environment for the converter script
-        export UV_PROJECT_ROOT="$temp_dir"
-        cd - > /dev/null
+        print_success "Python dependencies installed in $VENV_DIR"
     else
-        print_info "Installing Python dependencies with pip..."
-        uv pip install   --quiet \
+        print_info "Installing Python dependencies with python3 -m venv..."
+        python3 -m venv "$VENV_DIR"
+        "$VENV_DIR/bin/pip" install --quiet --upgrade \
             'markdown>=3.5' \
             'pygments>=2.15' \
             'pymdown-extensions>=10.0' \
@@ -155,33 +182,50 @@ EOF
             'markdown-it-py>=3.0.0' \
             'python-markdown-math>=0.8' &
         spinner $!
-        print_success "Python dependencies installed"
+        print_success "Python dependencies installed in $VENV_DIR"
     fi
+
+    export CONVERTER_PYTHON="$VENV_DIR/bin/python"
 }
 
 download_files() {
-    print_step "Downloading project files..."
-
-    local temp_dir=$(mktemp -d)
-    cd "$temp_dir"
-
-    # Download main files
-    curl -fsSL "${PROJECT_URL}/raw/main/src/gnome_markdown_quicklook/converter.py" -o converter.py &
-    local dl1_pid=$!
-
-    curl -fsSL "${PROJECT_URL}/raw/main/src/sushi-viewers/markdown.js" -o markdown.js &
-    local dl2_pid=$!
-
-    wait $dl1_pid $dl2_pid
-
-    if [[ ! -f converter.py || ! -f markdown.js ]]; then
-        print_error "Failed to download project files"
-        exit 1
+    local viewer_rel_path
+    if [[ "$SUSHI_API" == "plugins-1" ]]; then
+        viewer_rel_path="src/sushi-plugins-1/markdown.js"
+    else
+        viewer_rel_path="src/sushi-viewers/markdown.js"
     fi
 
-    print_success "Project files downloaded"
+    local script_dir=""
+    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+        script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    fi
 
-    # Export for use in installation
+    local temp_dir
+    temp_dir=$(mktemp -d)
+
+    if [[ -n "$script_dir" && -f "$script_dir/src/gnome_markdown_quicklook/converter.py" && -f "$script_dir/$viewer_rel_path" ]]; then
+        print_step "Copying local project files (${SUSHI_API})..."
+        cp "$script_dir/src/gnome_markdown_quicklook/converter.py" "$temp_dir/converter.py"
+        cp "$script_dir/$viewer_rel_path" "$temp_dir/markdown.js"
+        print_success "Project files ready"
+    else
+        print_step "Downloading project files (${SUSHI_API})..."
+        curl -fsSL "${PROJECT_URL}/raw/master/src/gnome_markdown_quicklook/converter.py" -o "$temp_dir/converter.py" &
+        local dl1_pid=$!
+
+        curl -fsSL "${PROJECT_URL}/raw/master/${viewer_rel_path}" -o "$temp_dir/markdown.js" &
+        local dl2_pid=$!
+
+        wait $dl1_pid $dl2_pid
+
+        if [[ ! -f "$temp_dir/converter.py" || ! -f "$temp_dir/markdown.js" ]]; then
+            print_error "Failed to download project files"
+            exit 1
+        fi
+        print_success "Project files downloaded"
+    fi
+
     export TEMP_FILES_DIR="$temp_dir"
 }
 
@@ -189,16 +233,24 @@ install_files() {
     print_step "Installing extension files..."
 
     # Create directories
-    mkdir -p "$SUSHI_DIR" "$CONVERTER_DIR" "$MIME_DIR"
+    mkdir -p "$SUSHI_DIR" "$CONVERTER_DIR" "$MIME_DIR" "$DATA_DIR"
 
-    # Install converter
-    cp "$TEMP_FILES_DIR/converter.py" "$CONVERTER_DIR/sushi-markdown-converter"
+    # Install converter alongside the persistent virtualenv and create a wrapper
+    cp "$TEMP_FILES_DIR/converter.py" "$DATA_DIR/converter.py"
+    chmod +x "$DATA_DIR/converter.py"
+
+    cat > "$CONVERTER_DIR/sushi-markdown-converter" << EOF
+#!/usr/bin/env bash
+exec "${CONVERTER_PYTHON}" "${DATA_DIR}/converter.py" "\$@"
+EOF
     chmod +x "$CONVERTER_DIR/sushi-markdown-converter"
 
     # Install Sushi viewer
     cp "$TEMP_FILES_DIR/markdown.js" "$SUSHI_DIR/"
 
-    print_success "Extension files installed"
+    rm -rf "$TEMP_FILES_DIR"
+
+    print_success "Extension files installed (${SUSHI_API})"
 }
 
 setup_mime_types() {
@@ -237,7 +289,7 @@ finalize_installation() {
     print_step "Finalizing installation..."
 
     # Restart Sushi
-    pkill -f sushi 2>/dev/null || true
+    pkill -f org.gnome.NautilusPreviewer 2>/dev/null || true
     sleep 1
 
     # Add to PATH if needed (user install)
