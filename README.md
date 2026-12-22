@@ -77,7 +77,8 @@ sushi-markdown-converter --help
 
 - **OS**: Linux with GNOME desktop
 - **GNOME Sushi**: File previewer (`sudo apt install gnome-sushi`)
-- **WebKit2GTK**: Web rendering (`sudo apt install libwebkit2gtk-4.1-dev`)
+  - Modern Sushi (`plugins-1` API / GTK4): requires **WebKit 6.0** (`gir1.2-webkit-6.0`)
+  - Legacy Sushi (`viewers` API / GTK3): requires **WebKit2GTK 4.1/4.0** (`libwebkit2gtk-4.1-dev` / `gir1.2-webkit2-4.1`)
 - **Python**: 3.8+ with pip or [uv](https://github.com/astral-sh/uv)
 
 ### Dependencies Auto-Install
@@ -184,19 +185,29 @@ cd gnome-markdown-quicklook
 # 3. Install Python dependencies
 uv sync  # or pip install -r requirements.txt
 
-# 4. Install converter
-sudo cp src/gnome_markdown_quicklook/converter.py /usr/local/bin/sushi-markdown-converter
-sudo chmod +x /usr/local/bin/sushi-markdown-converter
+# 4. Install converter wrapper pointing to the virtualenv Python
+# (avoids ModuleNotFoundError when system python3 lacks markdown packages)
+cat > ~/.local/bin/sushi-markdown-converter << EOF
+#!/usr/bin/env bash
+exec "$(pwd)/.venv/bin/python" "$(pwd)/src/gnome_markdown_quicklook/converter.py" "\$@"
+EOF
+chmod +x ~/.local/bin/sushi-markdown-converter
 
 # 5. Install Sushi viewer
-sudo cp src/sushi-viewers/markdown.js /usr/share/sushi/viewers/
+# For modern GNOME Sushi (plugins-1 / GTK4 / WebKit 6.0):
+mkdir -p ~/.local/share/sushi/plugins-1
+cp src/sushi-plugins-1/markdown.js ~/.local/share/sushi/plugins-1/
+# (System-wide: sudo cp src/sushi-plugins-1/markdown.js /usr/lib/sushi/plugins-1/)
+
+# For legacy GNOME Sushi (GTK3 / WebKit2 4.1):
+# sudo cp src/sushi-viewers/markdown.js /usr/share/sushi/viewers/
 
 # 6. Update MIME database
 sudo cp mime/markdown.xml /usr/share/mime/packages/
 sudo update-mime-database /usr/share/mime
 
 # 7. Restart Sushi
-pkill -f sushi
+pkill -f org.gnome.NautilusPreviewer || true
 ```
 
 </details>
@@ -221,16 +232,23 @@ pkill -f sushi
 ## 🗑️ Uninstall
 
 ```bash
-# Remove files
+# Remove files (user install / modern plugins-1)
+rm -f ~/.local/bin/sushi-markdown-converter
+rm -f ~/.local/share/sushi/plugins-1/markdown.js
+rm -rf ~/.local/share/gnome-markdown-quicklook
+
+# Remove files (system install / legacy)
 sudo rm -f /usr/local/bin/sushi-markdown-converter
 sudo rm -f /usr/share/sushi/viewers/markdown.js
+sudo rm -f /usr/lib/sushi/plugins-1/markdown.js
 sudo rm -f /usr/share/mime/packages/markdown.xml
+sudo rm -rf /opt/gnome-markdown-quicklook
 
 # Update MIME database
 sudo update-mime-database /usr/share/mime
 
 # Restart Sushi
-pkill -f sushi
+pkill -f org.gnome.NautilusPreviewer || true
 ```
 
 ## 📄 License
